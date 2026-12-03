@@ -1,8 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import {
   Activity, BedDouble, Building2, Calendar, CreditCard, DollarSign,
-  FlaskConical, Globe, LayoutDashboard, LogOut, Pill, ShieldCheck,
-  Stethoscope, Users, AlertTriangle, CheckCircle2, Plus, Search
+  FlaskConical, Globe, LayoutDashboard, LogOut, Pill,
+  CheckCircle2
 } from 'lucide-react';
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, PieChart, Pie, Cell } from 'recharts';
 import { apiRequest } from './api';
@@ -44,6 +44,21 @@ const I18N = {
     occupancy: 'អត្រាប្រើប្រាស់គ្រែ',
     signOut: 'ចាកចេញ'
   }
+};
+
+const Badge = ({ text, tone = 'slate' }) => {
+  const tones = {
+    slate: 'bg-slate-100 text-slate-700',
+    green: 'bg-emerald-100 text-emerald-700',
+    amber: 'bg-amber-100 text-amber-800',
+    red: 'bg-rose-100 text-rose-700',
+    blue: 'bg-sky-100 text-sky-700'
+  };
+  return (
+    <span className={`px-2.5 py-0.5 rounded-full text-xs font-semibold ${tones[tone] || tones.slate}`}>
+      {text}
+    </span>
+  );
 };
 
 export default function App() {
@@ -122,6 +137,57 @@ export default function App() {
 
   useEffect(() => { loadAll(); }, [token]);
 
+  const checkInAppointment = async (aptId) => {
+    try {
+      const updated = await apiRequest(`/appointments/${aptId}/check-in`, { method: 'POST', token });
+      notify(`Checked in! Queue #${updated.queue_no}`);
+      loadAll();
+    } catch (err) {
+      notify(err.message);
+    }
+  };
+
+  const verifyLabOrder = async (orderId) => {
+    try {
+      await apiRequest(`/lab/orders/${orderId}/verify`, { method: 'POST', token });
+      notify(`Lab order ${orderId} verified and released to doctor`);
+      loadAll();
+    } catch (err) {
+      notify(err.message);
+    }
+  };
+
+  const payInvoiceBalance = async (inv) => {
+    const bal = Number(inv.balance || 0);
+    if (bal <= 0) return;
+    try {
+      await apiRequest('/payments', {
+        method: 'POST',
+        token,
+        headers: { 'Idempotency-Key': `pay_${inv.id}_${Date.now()}` },
+        body: { invoice_id: inv.id, method: 'cash', amount: bal.toFixed(2), reference: 'Counter settlement' }
+      });
+      notify(`Recorded ${fmtMoney(bal)} payment for ${inv.id}`);
+      loadAll();
+    } catch (err) {
+      notify(err.message);
+    }
+  };
+
+  const dispenseQuick = async (medId) => {
+    try {
+      const res = await apiRequest('/pharmacy/dispenses', {
+        method: 'POST',
+        token,
+        body: { items: [{ medicine_id: medId, quantity: 5 }] }
+      });
+      notify(`FEFO Dispensed! Batch ${res.items[0].batch_no} — $${res.total.amount}`);
+      loadAll();
+    } catch (err) {
+      notify(err.message);
+    }
+  };
+
   if (!token) {
     return (
       <div className="min-h-screen bg-gradient-to-br from-slate-900 via-teal-950 to-slate-900 flex items-center justify-center p-6">
@@ -180,23 +246,8 @@ export default function App() {
     { id: 'finance', label: t.finance, icon: DollarSign }
   ];
 
-  const dispenseQuick = async (medId) => {
-    try {
-      const res = await apiRequest('/pharmacy/dispenses', {
-        method: 'POST',
-        token,
-        body: { items: [{ medicine_id: medId, quantity: 5 }] }
-      });
-      notify(`FEFO Dispensed! Batch ${res.items[0].batch_no} — $${res.total.amount}`);
-      loadAll();
-    } catch (err) {
-      notify(err.message);
-    }
-  };
-
   return (
     <div className="min-h-screen flex bg-slate-50">
-      {/* Sidebar */}
       <aside className="w-64 bg-slate-900 text-slate-200 flex flex-col shrink-0">
         <div className="p-5 flex items-center gap-3 border-b border-slate-800">
           <div className="w-9 h-9 rounded-lg bg-teal-500 text-white flex items-center justify-center">
@@ -229,7 +280,6 @@ export default function App() {
         </div>
       </aside>
 
-      {/* Main */}
       <main className="flex-1 flex flex-col min-w-0">
         <header className="h-16 bg-white border-b border-slate-200 px-6 flex items-center justify-between sticky top-0 z-10">
           <div className="flex items-center gap-2 text-sm font-semibold text-slate-700">
@@ -320,7 +370,7 @@ export default function App() {
             <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
               <div className="p-4 border-b border-slate-100 flex justify-between items-center">
                 <h2 className="font-bold text-slate-800">Digital Patient Registry (EMR)</h2>
-                <span className="text-xs text-slate-500">{patients.length} records</span>
+                <Badge text={`${patients.length} records`} tone="blue" />
               </div>
               <table className="w-full text-sm text-left">
                 <thead className="bg-slate-50 text-slate-500 text-xs uppercase">
@@ -338,11 +388,100 @@ export default function App() {
                       <td className="px-4 py-3 font-mono text-xs font-semibold text-teal-700">{p.patient_no}</td>
                       <td className="px-4 py-3 font-medium text-slate-900">{p.full_name}</td>
                       <td className="px-4 py-3 text-slate-600">{p.phone}</td>
-                      <td className="px-4 py-3"><span className="px-2 py-0.5 rounded-full text-xs bg-sky-50 text-sky-700">{p.category}</span></td>
+                      <td className="px-4 py-3"><Badge text={p.category} tone="blue" /></td>
                       <td className="px-4 py-3">
-                        {(p.allergies || []).length ? p.allergies.map(a => (
-                          <span key={a} className="mr-1 px-2 py-0.5 rounded-full text-xs bg-rose-50 text-rose-700 font-medium">{a}</span>
-                        )) : <span className="text-slate-400 text-xs">None</span>}
+                        {(p.allergies || []).length
+                          ? p.allergies.map(a => <span key={a} className="mr-1"><Badge text={a} tone="red" /></span>)
+                          : <span className="text-slate-400 text-xs">None</span>}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {tab === 'appointments' && (
+            <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+              <div className="p-4 border-b border-slate-100 flex justify-between items-center">
+                <h2 className="font-bold text-slate-800">Appointments & Outpatient Queue</h2>
+                <Badge text={`${appointments.length} scheduled`} tone="blue" />
+              </div>
+              <table className="w-full text-sm text-left">
+                <thead className="bg-slate-50 text-slate-500 text-xs uppercase">
+                  <tr>
+                    <th className="px-4 py-3">Queue</th>
+                    <th className="px-4 py-3">Patient</th>
+                    <th className="px-4 py-3">Doctor</th>
+                    <th className="px-4 py-3">Reason</th>
+                    <th className="px-4 py-3">Status</th>
+                    <th className="px-4 py-3">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {appointments.map(a => (
+                    <tr key={a.id} className="hover:bg-slate-50">
+                      <td className="px-4 py-3 font-mono font-bold text-teal-700">{a.queue_no ? `#${a.queue_no}` : '—'}</td>
+                      <td className="px-4 py-3 font-medium text-slate-900">{a.patient_name} <span className="text-xs text-slate-400">({a.patient_no})</span></td>
+                      <td className="px-4 py-3 text-slate-700">{a.doctor_name}</td>
+                      <td className="px-4 py-3 text-slate-600">{a.reason || 'Consultation'}</td>
+                      <td className="px-4 py-3"><Badge text={a.status} tone={a.status === 'checked_in' ? 'green' : 'amber'} /></td>
+                      <td className="px-4 py-3">
+                        {a.status === 'booked' ? (
+                          <button onClick={() => checkInAppointment(a.id)}
+                            className="px-3 py-1 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-xs font-medium">
+                            Check In
+                          </button>
+                        ) : <span className="text-xs text-slate-400">Active</span>}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {tab === 'laboratory' && (
+            <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+              <div className="p-4 border-b border-slate-100 flex justify-between items-center">
+                <h2 className="font-bold text-slate-800">Laboratory Orders & Flagged Results</h2>
+                <Badge text={`${labOrders.length} orders`} tone="blue" />
+              </div>
+              <table className="w-full text-sm text-left">
+                <thead className="bg-slate-50 text-slate-500 text-xs uppercase">
+                  <tr>
+                    <th className="px-4 py-3">Order ID</th>
+                    <th className="px-4 py-3">Patient</th>
+                    <th className="px-4 py-3">Priority</th>
+                    <th className="px-4 py-3">Results</th>
+                    <th className="px-4 py-3">Fee</th>
+                    <th className="px-4 py-3">Status</th>
+                    <th className="px-4 py-3">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {labOrders.map(l => (
+                    <tr key={l.id} className="hover:bg-slate-50">
+                      <td className="px-4 py-3 font-mono text-xs font-semibold text-slate-700">{l.id}</td>
+                      <td className="px-4 py-3 font-medium text-slate-900">{l.patient_name}</td>
+                      <td className="px-4 py-3"><Badge text={l.priority} tone={l.priority === 'urgent' ? 'red' : 'slate'} /></td>
+                      <td className="px-4 py-3 text-xs">
+                        {(l.results || []).length ? (l.results || []).map((r, i) => (
+                          <div key={i} className="flex items-center gap-1.5 mb-0.5">
+                            <span className="font-mono">{r.test_id}: {r.value} {r.unit}</span>
+                            <Badge text={r.flag || 'normal'} tone={r.flag === 'high' || r.flag === 'low' ? 'red' : 'green'} />
+                          </div>
+                        )) : <span className="text-slate-400">Awaiting results</span>}
+                      </td>
+                      <td className="px-4 py-3 font-medium">{fmtMoney(l.total_price)}</td>
+                      <td className="px-4 py-3"><Badge text={l.status} tone={l.status === 'verified' ? 'green' : 'amber'} /></td>
+                      <td className="px-4 py-3">
+                        {l.status !== 'verified' ? (
+                          <button onClick={() => verifyLabOrder(l.id)}
+                            className="px-3 py-1 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-xs font-medium">
+                            Verify
+                          </button>
+                        ) : <span className="text-xs text-emerald-700 font-medium">Released</span>}
                       </td>
                     </tr>
                   ))}
@@ -353,11 +492,9 @@ export default function App() {
 
           {tab === 'pharmacy' && (
             <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
-              <div className="p-4 border-b border-slate-100 flex justify-between items-center">
-                <div>
-                  <h2 className="font-bold text-slate-800">Pharmacy & FEFO Inventory</h2>
-                  <p className="text-xs text-slate-500">First-Expired, First-Out dispensing · Expired batches automatically blocked</p>
-                </div>
+              <div className="p-4 border-b border-slate-100">
+                <h2 className="font-bold text-slate-800">Pharmacy & FEFO Inventory</h2>
+                <p className="text-xs text-slate-500">First-Expired, First-Out dispensing · Expired batches automatically blocked</p>
               </div>
               <table className="w-full text-sm text-left">
                 <thead className="bg-slate-50 text-slate-500 text-xs uppercase">
@@ -376,9 +513,7 @@ export default function App() {
                       <td className="px-4 py-3 font-medium text-slate-900">{m.name} <span className="text-xs text-slate-400">({m.generic_name})</span></td>
                       <td className="px-4 py-3 text-slate-600">{m.strength} {m.form}</td>
                       <td className="px-4 py-3">
-                        <span className={`px-2 py-0.5 rounded-full text-xs font-semibold ${m.available_stock < m.reorder_level ? 'bg-amber-100 text-amber-800' : 'bg-emerald-50 text-emerald-700'}`}>
-                          {m.available_stock} {m.unit}
-                        </span>
+                        <Badge text={`${m.available_stock} ${m.unit}`} tone={m.available_stock < m.reorder_level ? 'amber' : 'green'} />
                       </td>
                       <td className="px-4 py-3 text-xs font-mono text-slate-600">{m.earliest_expiry ? String(m.earliest_expiry).slice(0, 10) : 'Out of stock'}</td>
                       <td className="px-4 py-3 font-medium">{fmtMoney(m.selling_price)}</td>
@@ -401,9 +536,7 @@ export default function App() {
                 <div key={r.bed_id} className={`p-5 rounded-xl border shadow-sm ${r.bed_status === 'occupied' ? 'bg-rose-50/40 border-rose-200' : 'bg-white border-slate-200'}`}>
                   <div className="flex justify-between items-center mb-2">
                     <span className="font-bold text-slate-900">Bed {r.bed_code}</span>
-                    <span className={`px-2.5 py-0.5 rounded-full text-xs font-semibold uppercase ${r.bed_status === 'occupied' ? 'bg-rose-100 text-rose-700' : 'bg-emerald-100 text-emerald-700'}`}>
-                      {r.bed_status}
-                    </span>
+                    <Badge text={r.bed_status} tone={r.bed_status === 'occupied' ? 'red' : 'green'} />
                   </div>
                   <div className="text-xs text-slate-500">Ward: <span className="uppercase font-semibold">{r.ward_type}</span> · Floor {r.floor}</div>
                   <div className="text-sm font-bold text-teal-700 mt-1">{fmtMoney(r.daily_rate)} / day</div>
@@ -413,15 +546,78 @@ export default function App() {
             </div>
           )}
 
-          {(tab === 'billing' || tab === 'finance' || tab === 'laboratory' || tab === 'appointments') && (
-            <div className="bg-white p-6 rounded-xl border border-slate-200 shadow-sm">
-              <h2 className="font-bold text-slate-800 capitalize mb-4">{tab} Live Records</h2>
-              <pre className="text-xs bg-slate-900 text-teal-300 p-4 rounded-lg overflow-auto max-h-96">
-                {JSON.stringify(
-                  tab === 'billing' ? invoices : tab === 'finance' ? expenses : tab === 'laboratory' ? labOrders : appointments,
-                  null, 2
-                )}
-              </pre>
+          {tab === 'billing' && (
+            <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+              <div className="p-4 border-b border-slate-100 flex justify-between items-center">
+                <h2 className="font-bold text-slate-800">Invoices & Cashier Settlements</h2>
+                <Badge text={`${invoices.length} invoices`} tone="blue" />
+              </div>
+              <table className="w-full text-sm text-left">
+                <thead className="bg-slate-50 text-slate-500 text-xs uppercase">
+                  <tr>
+                    <th className="px-4 py-3">Invoice ID</th>
+                    <th className="px-4 py-3">Patient</th>
+                    <th className="px-4 py-3">Total</th>
+                    <th className="px-4 py-3">Paid</th>
+                    <th className="px-4 py-3">Balance</th>
+                    <th className="px-4 py-3">Status</th>
+                    <th className="px-4 py-3">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {invoices.map(inv => (
+                    <tr key={inv.id} className="hover:bg-slate-50">
+                      <td className="px-4 py-3 font-mono text-xs font-semibold text-slate-700">{inv.id}</td>
+                      <td className="px-4 py-3 font-medium text-slate-900">{inv.patient_name}</td>
+                      <td className="px-4 py-3 font-medium">{fmtMoney(inv.total)}</td>
+                      <td className="px-4 py-3 text-emerald-700 font-medium">{fmtMoney(inv.paid)}</td>
+                      <td className="px-4 py-3 text-rose-700 font-semibold">{fmtMoney(inv.balance)}</td>
+                      <td className="px-4 py-3"><Badge text={inv.status} tone={inv.status === 'paid' ? 'green' : 'amber'} /></td>
+                      <td className="px-4 py-3">
+                        {Number(inv.balance) > 0 ? (
+                          <button onClick={() => payInvoiceBalance(inv)}
+                            className="px-3 py-1 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-xs font-medium">
+                            Settle Cash
+                          </button>
+                        ) : <span className="text-xs text-slate-400">Settled</span>}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {tab === 'finance' && (
+            <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+              <div className="p-4 border-b border-slate-100 flex justify-between items-center">
+                <h2 className="font-bold text-slate-800">Hospital Expenses & Cost Categories</h2>
+                <Badge text={`${expenses.length} items`} tone="blue" />
+              </div>
+              <table className="w-full text-sm text-left">
+                <thead className="bg-slate-50 text-slate-500 text-xs uppercase">
+                  <tr>
+                    <th className="px-4 py-3">Expense ID</th>
+                    <th className="px-4 py-3">Category</th>
+                    <th className="px-4 py-3">Description</th>
+                    <th className="px-4 py-3">Amount</th>
+                    <th className="px-4 py-3">Recurring</th>
+                    <th className="px-4 py-3">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {expenses.map(exp => (
+                    <tr key={exp.id} className="hover:bg-slate-50">
+                      <td className="px-4 py-3 font-mono text-xs font-semibold text-slate-700">{exp.id}</td>
+                      <td className="px-4 py-3"><Badge text={exp.category} tone="blue" /></td>
+                      <td className="px-4 py-3 font-medium text-slate-900">{exp.description}</td>
+                      <td className="px-4 py-3 font-bold text-slate-900">{fmtMoney(exp.amount)}</td>
+                      <td className="px-4 py-3 text-xs text-slate-600">{exp.recurring}</td>
+                      <td className="px-4 py-3"><Badge text={exp.status} tone={exp.status === 'approved' ? 'green' : 'amber'} /></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
           )}
         </div>
