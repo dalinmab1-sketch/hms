@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   Activity, BedDouble, Building2, Calendar, CreditCard, DollarSign,
-  FlaskConical, Globe, LayoutDashboard, LogOut, Pill,
+  FlaskConical, Globe, LayoutDashboard, LogOut, Pill, Users,
   CheckCircle2
 } from 'lucide-react';
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, PieChart, Pie, Cell } from 'recharts';
