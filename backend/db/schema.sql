@@ -194,7 +194,7 @@ CREATE TABLE IF NOT EXISTS beds (
   id TEXT PRIMARY KEY,
   room_id TEXT NOT NULL REFERENCES rooms(id),
   bed_code TEXT NOT NULL,
-  status TEXT DEFAULT 'available' CHECK (status IN ('available','occupied','maintenance'))
+  status TEXT DEFAULT 'available' CHECK (status IN ('available','reserved','occupied','maintenance'))
 );
 
 CREATE TABLE IF NOT EXISTS admissions (
@@ -205,7 +205,9 @@ CREATE TABLE IF NOT EXISTS admissions (
   doctor_id TEXT NOT NULL REFERENCES users(id),
   reason TEXT,
   daily_rate NUMERIC(12,2) NOT NULL,
-  status TEXT DEFAULT 'admitted' CHECK (status IN ('admitted','transferred','discharged')),
+  expected_days INT DEFAULT 1,
+  booked_via TEXT DEFAULT 'staff',
+  status TEXT DEFAULT 'admitted' CHECK (status IN ('reserved','admitted','transferred','discharged','cancelled')),
   admitted_at TIMESTAMPTZ DEFAULT NOW(),
   discharged_at TIMESTAMPTZ,
   discharge_summary TEXT,

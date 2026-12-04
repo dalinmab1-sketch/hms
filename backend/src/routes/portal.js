@@ -6,12 +6,19 @@ import { authenticate, authorize, JWT_SECRET, sendError, sendOk } from '../middl
 
 const router = express.Router();
 
-// 1. Public Hospital Info (Doctors, Lab Catalogue, Room Rates) — No Login Required
+// 1. Public Hospital Info (Doctors, Lab Catalogue, Rooms & Available Beds)
 router.get('/portal/public-info', async (req, res) => {
-  const [doctors, labTests, rooms, beds] = await Promise.all([
+  const [doctors, labTests, rooms, bedsList, bedSummary] = await Promise.all([
     pool.query("SELECT id, full_name, department FROM users WHERE role_code = 'DOC' AND is_active = TRUE ORDER BY full_name"),
     pool.query('SELECT id, code, name, sample_type, price FROM lab_tests ORDER BY name'),
     pool.query('SELECT DISTINCT ward_type, floor, daily_rate FROM rooms ORDER BY daily_rate ASC'),
+    pool.query(`
+      SELECT b.id AS bed_id, b.bed_code, b.status AS bed_status,
+             r.id AS room_id, r.room_no, r.ward_type, r.floor, r.daily_rate
+      FROM beds b
+      JOIN rooms r ON r.id = b.room_id
+      ORDER BY r.floor ASC, r.room_no ASC, b.bed_code ASC
+    `),
     pool.query("SELECT COUNT(*)::int AS total, COUNT(*) FILTER (WHERE status = 'available')::int AS available FROM beds")
   ]);
 
@@ -19,11 +26,22 @@ router.get('/portal/public-info', async (req, res) => {
     doctors: doctors.rows,
     lab_tests: labTests.rows,
     room_tariffs: rooms.rows,
-    bed_availability: beds.rows[0]
+    beds: bedsList.rows,
+    bed_availability: bedSummary.rows[0]
   });
 });
 
-// 2. Customer Self-Registration (or Activation of Existing Receptionist Record)
+// 2. Public Contact Form Submission (Recorded in Audit Log)
+router.post('/portal/contact', async (req, res) => {
+  const { full_name, phone, subject = 'General Inquiry', message } = req.body || {};
+  if (!full_name || !phone || !message) {
+    return sendError(req, res, 422, 'validation_failed', 'Name, phone number, and message are required.');
+  }
+  await writeAudit(null, 'public_contact_inquiry', 'contact', phone, { full_name, phone, subject, message });
+  return sendOk(req, res, { received: true }, 201);
+});
+
+// 3. Customer Self-Registration (or Activation of Existing Receptionist Record)
 router.post('/portal/register', async (req, res) => {
   const { full_name, sex = 'other', date_of_birth, phone, password, address = '', allergies = [] } = req.body || {};
   if (!phone || !password || password.length < 6) {
@@ -71,7 +89,7 @@ router.post('/portal/register', async (req, res) => {
   }, 201);
 });
 
-// 3. Customer Login (by Phone or Patient No like P-000123)
+// 4. Customer Login (by Phone or Patient No like P-000123)
 router.post('/portal/login', async (req, res) => {
   const { identifier, password } = req.body || {};
   if (!identifier || !password) {
@@ -104,10 +122,10 @@ router.post('/portal/login', async (req, res) => {
   });
 });
 
-// 4. Customer Personal Dashboard (Live Queue, Visits, Verified Lab Reports, Bills)
+// 5. Customer Personal Dashboard (Appointments, Room Bookings, Visits, Verified Labs, Bills)
 router.get('/portal/me', authenticate, authorize('PAT'), async (req, res) => {
   const patId = req.user.id;
-  const [patRes, aptsRes, visitsRes, rxRes, labsRes, invRes] = await Promise.all([
+  const [patRes, aptsRes, roomBookingsRes, visitsRes, rxRes, labsRes, invRes] = await Promise.all([
     pool.query('SELECT id, patient_no, full_name, sex, date_of_birth, phone, address, category, allergies FROM patients WHERE id = $1', [patId]),
     pool.query(`
       SELECT a.*, u.full_name AS doctor_name, u.department
@@ -115,6 +133,15 @@ router.get('/portal/me', authenticate, authorize('PAT'), async (req, res) => {
       JOIN users u ON u.id = a.doctor_id
       WHERE a.patient_id = $1
       ORDER BY a.start_at DESC
+    `, [patId]),
+    pool.query(`
+      SELECT adm.*, b.bed_code, r.room_no, r.ward_type, r.floor, u.full_name AS doctor_name
+      FROM admissions adm
+      JOIN beds b ON b.id = adm.bed_id
+      JOIN rooms r ON r.id = b.room_id
+      LEFT JOIN users u ON u.id = adm.doctor_id
+      WHERE adm.patient_id = $1
+      ORDER BY adm.admitted_at DESC
     `, [patId]),
     pool.query(`
       SELECT v.id, v.visit_type, v.chief_complaint, v.diagnoses, v.treatment_plan, v.status, v.created_at, u.full_name AS doctor_name
@@ -143,6 +170,7 @@ router.get('/portal/me', authenticate, authorize('PAT'), async (req, res) => {
   return sendOk(req, res, {
     profile: patRes.rows[0],
     appointments: aptsRes.rows,
+    room_bookings: roomBookingsRes.rows,
     visits: visitsRes.rows,
     prescriptions: rxRes.rows,
     lab_orders: safeLabs,
@@ -150,7 +178,7 @@ router.get('/portal/me', authenticate, authorize('PAT'), async (req, res) => {
   });
 });
 
-// 5. Customer Online Appointment Booking
+// 6. Customer Online Appointment Booking
 router.post('/portal/appointments', authenticate, authorize('PAT'), async (req, res) => {
   const { doctor_id, start_at, duration_minutes = 20, reason = '' } = req.body || {};
   if (!doctor_id || !start_at) {
@@ -184,6 +212,89 @@ router.post('/portal/appointments/:id/cancel', authenticate, authorize('PAT'), a
   );
   if (!rows[0]) return sendError(req, res, 404, 'not_found', 'Booked appointment not found.');
   return sendOk(req, res, rows[0]);
+});
+
+// 7. Customer Online Inpatient Room / Bed Reservation (Atomic Transaction)
+router.post('/portal/room-bookings', authenticate, authorize('PAT'), async (req, res) => {
+  const { bed_id, doctor_id = null, check_in_date, expected_days = 1, reason = '' } = req.body || {};
+  if (!bed_id) {
+    return sendError(req, res, 422, 'validation_failed', 'Please select an available bed.');
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    // Prevent double room booking for same patient
+    const existingStay = await client.query(
+      "SELECT id, status FROM admissions WHERE patient_id = $1 AND status IN ('reserved', 'admitted')",
+      [req.user.id]
+    );
+    if (existingStay.rows.length > 0) {
+      throw { status: 409, code: 'conflict', message: `You already have an active room (${existingStay.rows[0].status}).` };
+    }
+
+    const bedRes = await client.query(
+      'SELECT b.id, b.bed_code, b.status, r.room_no, r.ward_type, r.daily_rate FROM beds b JOIN rooms r ON r.id = b.room_id WHERE b.id = $1 FOR UPDATE OF b',
+      [bed_id]
+    );
+    const bed = bedRes.rows[0];
+    if (!bed) throw { status: 404, code: 'not_found', message: 'Selected bed not found.' };
+    if (bed.status !== 'available') {
+      throw { status: 409, code: 'conflict', message: 'This bed was just taken. Please select another available bed.' };
+    }
+
+    let resolvedDoc = doctor_id;
+    if (!resolvedDoc) {
+      const dRes = await client.query("SELECT id FROM users WHERE role_code = 'DOC' AND is_active = TRUE LIMIT 1");
+      resolvedDoc = dRes.rows[0]?.id;
+    }
+
+    const id = genId('adm');
+    const days = Math.max(1, Number(expected_days) || 1);
+    const startTs = check_in_date ? new Date(check_in_date).toISOString() : new Date().toISOString();
+
+    await client.query("UPDATE beds SET status = 'reserved' WHERE id = $1", [bed_id]);
+    const { rows } = await client.query(
+      `INSERT INTO admissions (id, branch_id, patient_id, bed_id, doctor_id, reason, daily_rate, expected_days, booked_via, status, admitted_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'portal','reserved',$9) RETURNING *`,
+      [id, req.branchId, req.user.id, bed_id, resolvedDoc, reason || 'Online Room Reservation', bed.daily_rate, days, startTs]
+    );
+
+    await client.query('COMMIT');
+    await writeAudit(null, 'patient_book_room', 'admission', id, { patient_id: req.user.id, bed_code: bed.bed_code, days });
+    return sendOk(req, res, { ...rows[0], bed_code: bed.bed_code, room_no: bed.room_no, ward_type: bed.ward_type }, 201);
+  } catch (err) {
+    await client.query('ROLLBACK');
+    if (err.status) return sendError(req, res, err.status, err.code, err.message);
+    return sendError(req, res, 500, 'internal_error', err.message);
+  } finally {
+    client.release();
+  }
+});
+
+router.post('/portal/room-bookings/:id/cancel', authenticate, authorize('PAT'), async (req, res) => {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const admRes = await client.query(
+      "SELECT * FROM admissions WHERE id = $1 AND patient_id = $2 AND status = 'reserved' FOR UPDATE",
+      [req.params.id, req.user.id]
+    );
+    const adm = admRes.rows[0];
+    if (!adm) throw { status: 404, code: 'not_found', message: 'Pending room reservation not found.' };
+
+    await client.query("UPDATE beds SET status = 'available' WHERE id = $1", [adm.bed_id]);
+    const { rows } = await client.query("UPDATE admissions SET status = 'cancelled' WHERE id = $1 RETURNING *", [adm.id]);
+    await client.query('COMMIT');
+    return sendOk(req, res, rows[0]);
+  } catch (err) {
+    await client.query('ROLLBACK');
+    if (err.status) return sendError(req, res, err.status, err.code, err.message);
+    return sendError(req, res, 500, 'internal_error', err.message);
+  } finally {
+    client.release();
+  }
 });
 
 export default router;

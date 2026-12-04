@@ -444,34 +444,172 @@ router.post('/surgeries/:id/complete', authenticate, authorize('DOC'), async (re
   return sendOk(req, res, rows[0]);
 });
 
-// --- ROOMS & ADMISSIONS ---
+// --- ROOMS, RESERVATIONS & ADMISSIONS (Transactional + Transfer + Check-in) ---
 router.get('/rooms', authenticate, authorize('ALL'), async (req, res) => {
   const { rows } = await pool.query(`
-    SELECT b.id AS bed_id, b.bed_code, b.status AS bed_status, r.id AS room_id, r.room_no, r.ward_type, r.floor, r.daily_rate,
-           a.id AS admission_id, p.full_name AS patient_name, a.admitted_at
+    SELECT b.id AS bed_id, b.bed_code, b.status AS bed_status,
+           r.id AS room_id, r.room_no, r.ward_type, r.floor, r.daily_rate, r.housekeeping_status,
+           a.id AS admission_id, a.status AS admission_status, a.reason, a.expected_days, a.booked_via, a.admitted_at,
+           p.id AS patient_id, p.patient_no, p.full_name AS patient_name, p.phone AS patient_phone,
+           u.full_name AS doctor_name
     FROM beds b
     JOIN rooms r ON r.id = b.room_id
-    LEFT JOIN admissions a ON a.bed_id = b.id AND a.status = 'admitted'
+    LEFT JOIN admissions a ON a.bed_id = b.id AND a.status IN ('admitted', 'reserved')
     LEFT JOIN patients p ON p.id = a.patient_id
-    ORDER BY r.floor, r.room_no, b.bed_code
+    LEFT JOIN users u ON u.id = a.doctor_id
+    ORDER BY r.floor ASC, r.room_no ASC, b.bed_code ASC
   `);
-  return sendOk(req, res, rows);
+
+  const enriched = rows.map(row => {
+    if (row.admission_status === 'admitted' && row.admitted_at) {
+      const days = Math.max(1, Math.ceil((Date.now() - new Date(row.admitted_at).getTime()) / (1000 * 60 * 60 * 24)));
+      return { ...row, accrued_days: days, accrued_charge: (days * parseFloat(row.daily_rate)).toFixed(2) };
+    }
+    return { ...row, accrued_days: 0, accrued_charge: '0.00' };
+  });
+
+  return sendOk(req, res, enriched);
 });
 
 router.post('/admissions', authenticate, authorize('REC', 'DOC', 'NUR'), async (req, res) => {
-  const { patient_id, bed_id, doctor_id, reason = '' } = req.body || {};
-  const bedRes = await pool.query('SELECT b.status, r.daily_rate FROM beds b JOIN rooms r ON r.id = b.room_id WHERE b.id = $1', [bed_id]);
-  if (!bedRes.rows[0]) return sendError(req, res, 404, 'not_found', 'Bed not found.');
-  if (bedRes.rows[0].status !== 'available') return sendError(req, res, 409, 'conflict', 'Selected bed is already occupied.');
-  const id = genId('adm');
-  await pool.query("UPDATE beds SET status = 'occupied' WHERE id = $1", [bed_id]);
-  const { rows } = await pool.query(
-    `INSERT INTO admissions (id, branch_id, patient_id, bed_id, doctor_id, reason, daily_rate)
-     VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
-    [id, req.branchId, patient_id, bed_id, doctor_id || req.user.id, reason, bedRes.rows[0].daily_rate]
-  );
-  await writeAudit(req.user.id, 'admit_patient', 'admission', id, { patient_id, bed_id });
-  return sendOk(req, res, rows[0], 201);
+  const { patient_id, bed_id, doctor_id, reason = '', expected_days = 1 } = req.body || {};
+  if (!patient_id || !bed_id) {
+    return sendError(req, res, 422, 'validation_failed', 'patient_id and bed_id are required.');
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    // Prevent admitting a patient who already has an active bed or reservation
+    const activeStay = await client.query(
+      "SELECT id, status FROM admissions WHERE patient_id = $1 AND status IN ('admitted', 'reserved')",
+      [patient_id]
+    );
+    if (activeStay.rows.length > 0) {
+      throw { status: 409, code: 'conflict', message: `Patient already has an active ${activeStay.rows[0].status} room (${activeStay.rows[0].id}).` };
+    }
+
+    const bedRes = await client.query(
+      'SELECT b.id, b.status, r.daily_rate FROM beds b JOIN rooms r ON r.id = b.room_id WHERE b.id = $1 FOR UPDATE OF b',
+      [bed_id]
+    );
+    if (!bedRes.rows[0]) throw { status: 404, code: 'not_found', message: 'Bed not found.' };
+    if (bedRes.rows[0].status !== 'available') {
+      throw { status: 409, code: 'conflict', message: `Bed is currently ${bedRes.rows[0].status}.` };
+    }
+
+    let resolvedDoc = doctor_id;
+    if (!resolvedDoc) {
+      const docRes = await client.query("SELECT id FROM users WHERE role_code = 'DOC' AND is_active = TRUE LIMIT 1");
+      resolvedDoc = docRes.rows[0]?.id || req.user.id;
+    }
+
+    const id = genId('adm');
+    await client.query("UPDATE beds SET status = 'occupied' WHERE id = $1", [bed_id]);
+    const { rows } = await client.query(
+      `INSERT INTO admissions (id, branch_id, patient_id, bed_id, doctor_id, reason, daily_rate, expected_days, booked_via, status)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'staff','admitted') RETURNING *`,
+      [id, req.branchId, patient_id, bed_id, resolvedDoc, reason, bedRes.rows[0].daily_rate, Math.max(1, Number(expected_days) || 1)]
+    );
+
+    await client.query('COMMIT');
+    await writeAudit(req.user.id, 'admit_patient', 'admission', id, { patient_id, bed_id });
+    return sendOk(req, res, rows[0], 201);
+  } catch (err) {
+    await client.query('ROLLBACK');
+    if (err.status) return sendError(req, res, err.status, err.code, err.message);
+    return sendError(req, res, 500, 'internal_error', err.message);
+  } finally {
+    client.release();
+  }
+});
+
+// Confirm check-in for an online customer room reservation
+router.post('/admissions/:id/confirm-checkin', authenticate, authorize('REC', 'NUR', 'DOC'), async (req, res) => {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const admRes = await client.query("SELECT * FROM admissions WHERE id = $1 AND status = 'reserved' FOR UPDATE", [req.params.id]);
+    const adm = admRes.rows[0];
+    if (!adm) throw { status: 404, code: 'not_found', message: 'Reserved room booking not found.' };
+
+    await client.query("UPDATE beds SET status = 'occupied' WHERE id = $1", [adm.bed_id]);
+    const { rows } = await client.query(
+      "UPDATE admissions SET status = 'admitted', admitted_at = NOW() WHERE id = $1 RETURNING *",
+      [adm.id]
+    );
+    await client.query('COMMIT');
+    await writeAudit(req.user.id, 'confirm_room_checkin', 'admission', adm.id, { bed_id: adm.bed_id });
+    return sendOk(req, res, rows[0]);
+  } catch (err) {
+    await client.query('ROLLBACK');
+    if (err.status) return sendError(req, res, err.status, err.code, err.message);
+    return sendError(req, res, 500, 'internal_error', err.message);
+  } finally {
+    client.release();
+  }
+});
+
+// Transfer admitted patient to another available bed (API Doc 5.6)
+router.post('/admissions/:id/transfer', authenticate, authorize('NUR', 'DOC'), async (req, res) => {
+  const { target_bed_id } = req.body || {};
+  if (!target_bed_id) return sendError(req, res, 422, 'validation_failed', 'target_bed_id is required.');
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const admRes = await client.query("SELECT * FROM admissions WHERE id = $1 AND status = 'admitted' FOR UPDATE", [req.params.id]);
+    const adm = admRes.rows[0];
+    if (!adm) throw { status: 404, code: 'not_found', message: 'Active admission not found.' };
+
+    const newBedRes = await client.query(
+      'SELECT b.id, b.status, r.daily_rate FROM beds b JOIN rooms r ON r.id = b.room_id WHERE b.id = $1 FOR UPDATE OF b',
+      [target_bed_id]
+    );
+    if (!newBedRes.rows[0]) throw { status: 404, code: 'not_found', message: 'Target bed not found.' };
+    if (newBedRes.rows[0].status !== 'available') throw { status: 409, code: 'conflict', message: 'Target bed is not available.' };
+
+    await client.query("UPDATE beds SET status = 'available' WHERE id = $1", [adm.bed_id]);
+    await client.query("UPDATE beds SET status = 'occupied' WHERE id = $1", [target_bed_id]);
+    const { rows } = await client.query(
+      'UPDATE admissions SET bed_id = $1, daily_rate = $2 WHERE id = $3 RETURNING *',
+      [target_bed_id, newBedRes.rows[0].daily_rate, adm.id]
+    );
+
+    await client.query('COMMIT');
+    await writeAudit(req.user.id, 'transfer_bed', 'admission', adm.id, { from_bed: adm.bed_id, to_bed: target_bed_id });
+    return sendOk(req, res, rows[0]);
+  } catch (err) {
+    await client.query('ROLLBACK');
+    if (err.status) return sendError(req, res, err.status, err.code, err.message);
+    return sendError(req, res, 500, 'internal_error', err.message);
+  } finally {
+    client.release();
+  }
+});
+
+// Cancel a room reservation
+router.post('/admissions/:id/cancel', authenticate, authorize('REC', 'NUR', 'DOC'), async (req, res) => {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const admRes = await client.query("SELECT * FROM admissions WHERE id = $1 AND status = 'reserved' FOR UPDATE", [req.params.id]);
+    const adm = admRes.rows[0];
+    if (!adm) throw { status: 404, code: 'not_found', message: 'Reserved booking not found.' };
+
+    await client.query("UPDATE beds SET status = 'available' WHERE id = $1", [adm.bed_id]);
+    const { rows } = await client.query("UPDATE admissions SET status = 'cancelled' WHERE id = $1 RETURNING *", [adm.id]);
+    await client.query('COMMIT');
+    await writeAudit(req.user.id, 'cancel_room_booking', 'admission', adm.id);
+    return sendOk(req, res, rows[0]);
+  } catch (err) {
+    await client.query('ROLLBACK');
+    if (err.status) return sendError(req, res, err.status, err.code, err.message);
+    return sendError(req, res, 500, 'internal_error', err.message);
+  } finally {
+    client.release();
+  }
 });
 
 router.post('/admissions/:id/discharge', authenticate, authorize('DOC'), async (req, res) => {

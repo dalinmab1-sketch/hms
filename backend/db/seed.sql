@@ -64,16 +64,21 @@ ON CONFLICT (id) DO NOTHING;
 -- Rooms & Beds
 INSERT INTO rooms (id, branch_id, room_no, ward_type, floor, daily_rate) VALUES
   ('rm_101', 'brn_pp_main', '101', 'general', 1, 45.00),
+  ('rm_102', 'brn_pp_main', '102', 'general', 1, 45.00),
   ('rm_201', 'brn_pp_main', '201', 'private', 2, 120.00),
   ('rm_202', 'brn_pp_main', '202', 'private', 2, 120.00),
+  ('rm_203', 'brn_pp_main', '203', 'private', 2, 135.00),
   ('rm_301', 'brn_pp_main', '301-ICU', 'icu', 3, 280.00)
 ON CONFLICT (id) DO NOTHING;
 
 INSERT INTO beds (id, room_id, bed_code, status) VALUES
   ('bed_101_A', 'rm_101', '101-A', 'available'),
   ('bed_101_B', 'rm_101', '101-B', 'occupied'),
+  ('bed_102_A', 'rm_102', '102-A', 'available'),
+  ('bed_102_B', 'rm_102', '102-B', 'available'),
   ('bed_201_A', 'rm_201', '201-A', 'occupied'),
   ('bed_202_A', 'rm_202', '202-A', 'available'),
+  ('bed_203_A', 'rm_203', '203-A', 'available'),
   ('bed_301_A', 'rm_301', 'ICU-01', 'occupied'),
   ('bed_301_B', 'rm_301', 'ICU-02', 'available')
 ON CONFLICT (id) DO NOTHING;
