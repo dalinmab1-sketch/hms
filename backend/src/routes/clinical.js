@@ -1,11 +1,12 @@
 import express from 'express';
 import { pool, genId, writeAudit } from '../db.js';
 import { authenticate, authorize, sendError, sendOk } from '../middleware/auth.js';
+import { postChargeToInvoice } from '../utils/billing.js';
 
 const router = express.Router();
 
 // --- PATIENTS ---
-router.get('/patients', authenticate, authorize('ALL'), async (req, res) => {
+router.get('/patients', authenticate, authorize('ADM', 'REC', 'NUR', 'DOC', 'CSH', 'PHA', 'LAB', 'ACC', 'MGR'), async (req, res) => {
   const q = (req.query.q || '').trim();
   const params = [];
   let sql = 'SELECT * FROM patients';
@@ -18,13 +19,38 @@ router.get('/patients', authenticate, authorize('ALL'), async (req, res) => {
   return sendOk(req, res, rows, 200, { total: rows.length });
 });
 
+router.get('/patients/:id/history', authenticate, authorize('ADM', 'DOC', 'NUR'), async (req, res) => {
+  const patRes = await pool.query('SELECT * FROM patients WHERE id = $1', [req.params.id]);
+  if (!patRes.rows[0]) return sendError(req, res, 404, 'not_found', 'Patient not found.');
+
+  const [visits, labs, prescriptions, admissions, surgeries] = await Promise.all([
+    pool.query('SELECT v.*, u.full_name AS doctor_name FROM visits v JOIN users u ON u.id = v.doctor_id WHERE v.patient_id = $1 ORDER BY v.created_at DESC', [req.params.id]),
+    pool.query('SELECT * FROM lab_orders WHERE patient_id = $1 ORDER BY created_at DESC', [req.params.id]),
+    pool.query('SELECT * FROM prescriptions WHERE patient_id = $1 ORDER BY created_at DESC', [req.params.id]),
+    pool.query('SELECT * FROM admissions WHERE patient_id = $1 ORDER BY admitted_at DESC', [req.params.id]),
+    pool.query('SELECT * FROM surgeries WHERE patient_id = $1 ORDER BY scheduled_start DESC', [req.params.id])
+  ]);
+
+  return sendOk(req, res, {
+    patient: patRes.rows[0],
+    visits: visits.rows,
+    lab_orders: labs.rows,
+    prescriptions: prescriptions.rows,
+    admissions: admissions.rows,
+    surgeries: surgeries.rows
+  });
+});
+
 router.post('/patients', authenticate, authorize('REC', 'NUR', 'DOC'), async (req, res) => {
   const { full_name, sex, date_of_birth, phone, address, national_id, category = 'self_pay', allergies = [], emergency_contact = {}, confirm_new = false } = req.body || {};
   if (!full_name || !sex || !date_of_birth || !phone) {
     return sendError(req, res, 422, 'validation_failed', 'full_name, sex, date_of_birth, and phone are required.');
   }
   if (!confirm_new) {
-    const dup = await pool.query('SELECT id, patient_no, full_name, phone FROM patients WHERE phone = $1 OR (national_id IS NOT NULL AND national_id = $2)', [phone, national_id || '']);
+    const dup = await pool.query(
+      'SELECT id, patient_no, full_name, phone FROM patients WHERE phone = $1 OR (national_id IS NOT NULL AND national_id = $2)',
+      [phone, national_id || '']
+    );
     if (dup.rows.length > 0) {
       return sendError(req, res, 409, 'conflict', 'Possible duplicate patient detected. Resend with confirm_new: true to override.', dup.rows);
     }
@@ -47,7 +73,7 @@ router.get('/doctors', authenticate, authorize('ALL'), async (req, res) => {
   return sendOk(req, res, rows);
 });
 
-router.get('/appointments', authenticate, authorize('REC', 'DOC', 'NUR', 'MGR'), async (req, res) => {
+router.get('/appointments', authenticate, authorize('ADM', 'REC', 'DOC', 'NUR', 'MGR'), async (req, res) => {
   const { rows } = await pool.query(`
     SELECT a.*, p.full_name AS patient_name, p.patient_no, p.allergies, u.full_name AS doctor_name
     FROM appointments a
@@ -58,7 +84,7 @@ router.get('/appointments', authenticate, authorize('REC', 'DOC', 'NUR', 'MGR'),
   return sendOk(req, res, rows);
 });
 
-router.post('/appointments', authenticate, authorize('REC', 'DOC'), async (req, res) => {
+router.post('/appointments', authenticate, authorize('REC'), async (req, res) => {
   const { patient_id, doctor_id, start_at, duration_minutes = 20, reason = '' } = req.body || {};
   if (!patient_id || !doctor_id || !start_at) {
     return sendError(req, res, 422, 'validation_failed', 'patient_id, doctor_id, and start_at are required.');
@@ -82,14 +108,192 @@ router.post('/appointments', authenticate, authorize('REC', 'DOC'), async (req, 
   return sendOk(req, res, rows[0], 201);
 });
 
-router.post('/appointments/:id/check-in', authenticate, authorize('REC', 'NUR'), async (req, res) => {
+router.post('/appointments/:id/cancel', authenticate, authorize('REC'), async (req, res) => {
+  const { rows } = await pool.query(
+    "UPDATE appointments SET status = 'cancelled' WHERE id = $1 RETURNING *",
+    [req.params.id]
+  );
+  if (!rows[0]) return sendError(req, res, 404, 'not_found', 'Appointment not found.');
+  await writeAudit(req.user.id, 'cancel_appointment', 'appointment', req.params.id);
+  return sendOk(req, res, rows[0]);
+});
+
+router.post('/appointments/:id/check-in', authenticate, authorize('REC'), async (req, res) => {
   const qRes = await pool.query("SELECT COALESCE(MAX(queue_no), 0) + 1 AS next_q FROM appointments WHERE DATE(start_at) = CURRENT_DATE");
   const { rows } = await pool.query(
     "UPDATE appointments SET status = 'checked_in', queue_no = $1 WHERE id = $2 RETURNING *",
     [qRes.rows[0].next_q, req.params.id]
   );
   if (!rows[0]) return sendError(req, res, 404, 'not_found', 'Appointment not found.');
+  await writeAudit(req.user.id, 'check_in_appointment', 'appointment', req.params.id, { queue_no: qRes.rows[0].next_q });
   return sendOk(req, res, rows[0]);
+});
+
+// --- CONSULTATIONS / VISITS ---
+router.get('/visits', authenticate, authorize('ADM', 'DOC', 'NUR'), async (req, res) => {
+  const { rows } = await pool.query(`
+    SELECT v.*, p.full_name AS patient_name, p.patient_no, p.allergies, u.full_name AS doctor_name
+    FROM visits v
+    JOIN patients p ON p.id = v.patient_id
+    JOIN users u ON u.id = v.doctor_id
+    ORDER BY v.created_at DESC
+  `);
+  return sendOk(req, res, rows);
+});
+
+router.get('/visits/:id', authenticate, authorize('ADM', 'DOC', 'NUR'), async (req, res) => {
+  const { rows } = await pool.query(`
+    SELECT v.*, p.full_name AS patient_name, p.patient_no, p.allergies, u.full_name AS doctor_name
+    FROM visits v
+    JOIN patients p ON p.id = v.patient_id
+    JOIN users u ON u.id = v.doctor_id
+    WHERE v.id = $1
+  `, [req.params.id]);
+  if (!rows[0]) return sendError(req, res, 404, 'not_found', 'Visit not found.');
+  return sendOk(req, res, rows[0]);
+});
+
+router.post('/visits', authenticate, authorize('DOC', 'REC'), async (req, res) => {
+  const { patient_id, doctor_id, appointment_id = null, visit_type = 'OPD', chief_complaint = '', consultation_fee = 10.00 } = req.body || {};
+  const resolvedDoctorId = doctor_id || (req.user.role === 'DOC' ? req.user.id : null);
+  if (!patient_id || !resolvedDoctorId) {
+    return sendError(req, res, 422, 'validation_failed', 'patient_id and doctor_id are required.');
+  }
+  const id = genId('vis');
+  const { rows } = await pool.query(
+    `INSERT INTO visits (id, branch_id, patient_id, doctor_id, appointment_id, visit_type, chief_complaint, consultation_fee)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
+    [id, req.branchId, patient_id, resolvedDoctorId, appointment_id, visit_type, chief_complaint, consultation_fee]
+  );
+  if (appointment_id) {
+    await pool.query("UPDATE appointments SET status = 'completed' WHERE id = $1", [appointment_id]);
+  }
+  await writeAudit(req.user.id, 'start_visit', 'visit', id, { patient_id, appointment_id });
+  return sendOk(req, res, rows[0], 201);
+});
+
+router.patch('/visits/:id', authenticate, authorize('DOC', 'NUR'), async (req, res) => {
+  const { chief_complaint, vitals, examination, treatment_plan } = req.body || {};
+  const { rows } = await pool.query(
+    `UPDATE visits
+     SET chief_complaint = COALESCE($1, chief_complaint),
+         vitals = COALESCE($2::jsonb, vitals),
+         examination = COALESCE($3, examination),
+         treatment_plan = COALESCE($4, treatment_plan),
+         updated_at = NOW()
+     WHERE id = $5 AND status = 'open'
+     RETURNING *`,
+    [
+      chief_complaint ?? null,
+      vitals ? JSON.stringify(vitals) : null,
+      examination ?? null,
+      treatment_plan ?? null,
+      req.params.id
+    ]
+  );
+  if (!rows[0]) return sendError(req, res, 404, 'not_found', 'Active visit not found.');
+  await writeAudit(req.user.id, 'update_visit', 'visit', req.params.id);
+  return sendOk(req, res, rows[0]);
+});
+
+router.post('/visits/:id/diagnoses', authenticate, authorize('DOC'), async (req, res) => {
+  const { code = '', description } = req.body || {};
+  if (!description) return sendError(req, res, 422, 'validation_failed', 'Diagnosis description is required.');
+  const diagEntry = { id: genId('diag'), code, description, added_by: req.user.id, added_at: new Date().toISOString() };
+  const { rows } = await pool.query(
+    `UPDATE visits
+     SET diagnoses = diagnoses || $1::jsonb, updated_at = NOW()
+     WHERE id = $2 RETURNING *`,
+    [JSON.stringify([diagEntry]), req.params.id]
+  );
+  if (!rows[0]) return sendError(req, res, 404, 'not_found', 'Visit not found.');
+  await writeAudit(req.user.id, 'add_diagnosis', 'visit', req.params.id, { description });
+  return sendOk(req, res, rows[0], 201);
+});
+
+router.post('/visits/:id/prescriptions', authenticate, authorize('DOC'), async (req, res) => {
+  const { items = [], notes = '', override_allergy = false } = req.body || {};
+  if (!items.length) return sendError(req, res, 422, 'validation_failed', 'At least one prescription item is required.');
+
+  const visRes = await pool.query(
+    'SELECT v.*, p.allergies FROM visits v JOIN patients p ON p.id = v.patient_id WHERE v.id = $1',
+    [req.params.id]
+  );
+  const visit = visRes.rows[0];
+  if (!visit) return sendError(req, res, 404, 'not_found', 'Visit not found.');
+
+  const allergies = (visit.allergies || []).map(a => String(a).toLowerCase());
+  const enrichedItems = [];
+  const allergyConflicts = [];
+
+  for (const item of items) {
+    const medRes = await pool.query('SELECT id, name, generic_name, strength, form FROM medicines WHERE id = $1', [item.medicine_id]);
+    const med = medRes.rows[0];
+    if (!med) return sendError(req, res, 404, 'not_found', `Medicine ${item.medicine_id} not found.`);
+
+    const medText = `${med.name} ${med.generic_name}`.toLowerCase();
+    for (const allergen of allergies) {
+      if (allergen && medText.includes(allergen)) {
+        allergyConflicts.push({ medicine: med.name, allergen });
+      }
+    }
+    enrichedItems.push({
+      medicine_id: med.id,
+      medicine_name: med.name,
+      dose: item.dose || '',
+      frequency: item.frequency || '',
+      duration_days: Number(item.duration_days) || 1,
+      quantity: Number(item.quantity) || 1
+    });
+  }
+
+  if (allergyConflicts.length > 0 && !override_allergy) {
+    return sendError(
+      req,
+      res,
+      409,
+      'conflict',
+      'Allergy conflict detected! Confirm override_allergy: true if clinically justified.',
+      allergyConflicts
+    );
+  }
+
+  const rxId = genId('rx');
+  const { rows } = await pool.query(
+    `INSERT INTO prescriptions (id, branch_id, visit_id, patient_id, doctor_id, items, notes, status)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,'pending') RETURNING *`,
+    [rxId, req.branchId, visit.id, visit.patient_id, req.user.id, JSON.stringify(enrichedItems), notes]
+  );
+  await writeAudit(req.user.id, 'create_prescription', 'prescription', rxId, { visit_id: visit.id });
+  return sendOk(req, res, rows[0], 201);
+});
+
+router.post('/visits/:id/close', authenticate, authorize('DOC'), async (req, res) => {
+  const visRes = await pool.query('SELECT * FROM visits WHERE id = $1', [req.params.id]);
+  const visit = visRes.rows[0];
+  if (!visit) return sendError(req, res, 404, 'not_found', 'Visit not found.');
+  if (visit.status === 'closed') return sendError(req, res, 409, 'conflict', 'Visit is already closed.');
+
+  const { rows } = await pool.query(
+    "UPDATE visits SET status = 'closed', is_billed = TRUE, closed_at = NOW(), updated_at = NOW() WHERE id = $1 RETURNING *",
+    [visit.id]
+  );
+
+  let invoice = null;
+  if (!visit.is_billed) {
+    invoice = await postChargeToInvoice(pool, {
+      branchId: visit.branch_id,
+      patientId: visit.patient_id,
+      visitId: visit.id,
+      description: `Outpatient Consultation (${visit.id})`,
+      revenueCategory: 'consultation',
+      quantity: 1,
+      unitPrice: visit.consultation_fee || 10.00
+    });
+  }
+
+  await writeAudit(req.user.id, 'close_visit', 'visit', visit.id, { billed: visit.consultation_fee });
+  return sendOk(req, res, { visit: rows[0], invoice });
 });
 
 // --- LABORATORY ---
@@ -98,7 +302,7 @@ router.get('/lab/tests', authenticate, authorize('ALL'), async (req, res) => {
   return sendOk(req, res, rows);
 });
 
-router.get('/lab/orders', authenticate, authorize('LAB', 'DOC', 'NUR', 'MGR'), async (req, res) => {
+router.get('/lab/orders', authenticate, authorize('ADM', 'LAB', 'DOC', 'NUR', 'MGR'), async (req, res) => {
   const { rows } = await pool.query(`
     SELECT l.*, p.full_name AS patient_name, p.patient_no
     FROM lab_orders l JOIN patients p ON p.id = l.patient_id
@@ -107,7 +311,7 @@ router.get('/lab/orders', authenticate, authorize('LAB', 'DOC', 'NUR', 'MGR'), a
   return sendOk(req, res, rows);
 });
 
-router.post('/lab/orders', authenticate, authorize('DOC', 'LAB'), async (req, res) => {
+router.post('/lab/orders', authenticate, authorize('DOC'), async (req, res) => {
   const { patient_id, visit_id = null, tests = [], priority = 'routine' } = req.body || {};
   if (!patient_id || tests.length === 0) {
     return sendError(req, res, 422, 'validation_failed', 'patient_id and at least one test ID are required.');
@@ -121,6 +325,16 @@ router.post('/lab/orders', authenticate, authorize('DOC', 'LAB'), async (req, re
   );
   await writeAudit(req.user.id, 'create_lab_order', 'lab_order', id, { tests });
   return sendOk(req, res, rows[0], 201);
+});
+
+router.post('/lab/orders/:id/collect', authenticate, authorize('LAB', 'NUR'), async (req, res) => {
+  const { rows } = await pool.query(
+    "UPDATE lab_orders SET status = 'collected', updated_at = NOW() WHERE id = $1 RETURNING *",
+    [req.params.id]
+  );
+  if (!rows[0]) return sendError(req, res, 404, 'not_found', 'Lab order not found.');
+  await writeAudit(req.user.id, 'collect_lab_sample', 'lab_order', req.params.id);
+  return sendOk(req, res, rows[0]);
 });
 
 router.post('/lab/orders/:id/results', authenticate, authorize('LAB'), async (req, res) => {
@@ -141,20 +355,38 @@ router.post('/lab/orders/:id/results', authenticate, authorize('LAB'), async (re
     "UPDATE lab_orders SET results = $1, status = 'resulted', updated_at = NOW() WHERE id = $2 RETURNING *",
     [JSON.stringify(flagged), req.params.id]
   );
+  if (!rows[0]) return sendError(req, res, 404, 'not_found', 'Lab order not found.');
   return sendOk(req, res, rows[0]);
 });
 
 router.post('/lab/orders/:id/verify', authenticate, authorize('LAB'), async (req, res) => {
+  const curRes = await pool.query('SELECT * FROM lab_orders WHERE id = $1', [req.params.id]);
+  const order = curRes.rows[0];
+  if (!order) return sendError(req, res, 404, 'not_found', 'Lab order not found.');
+
   const { rows } = await pool.query(
-    "UPDATE lab_orders SET status = 'verified', verified_by = $1, updated_at = NOW() WHERE id = $2 RETURNING *",
+    "UPDATE lab_orders SET status = 'verified', verified_by = $1, is_billed = TRUE, updated_at = NOW() WHERE id = $2 RETURNING *",
     [req.user.id, req.params.id]
   );
+
+  if (!order.is_billed && parseFloat(order.total_price) > 0) {
+    await postChargeToInvoice(pool, {
+      branchId: order.branch_id,
+      patientId: order.patient_id,
+      visitId: order.visit_id,
+      description: `Laboratory Panel (${order.id})`,
+      revenueCategory: 'laboratory',
+      quantity: 1,
+      unitPrice: order.total_price
+    });
+  }
+
   await writeAudit(req.user.id, 'verify_lab_order', 'lab_order', req.params.id);
   return sendOk(req, res, rows[0]);
 });
 
 // --- SURGERY & OPERATING ROOMS ---
-router.get('/surgeries', authenticate, authorize('DOC', 'NUR', 'MGR'), async (req, res) => {
+router.get('/surgeries', authenticate, authorize('ADM', 'DOC', 'NUR', 'MGR'), async (req, res) => {
   const { rows } = await pool.query(`
     SELECT s.*, p.full_name AS patient_name, u.full_name AS surgeon_name, o.name AS room_name
     FROM surgeries s
@@ -187,6 +419,31 @@ router.post('/surgeries', authenticate, authorize('DOC'), async (req, res) => {
   return sendOk(req, res, rows[0], 201);
 });
 
+router.post('/surgeries/:id/complete', authenticate, authorize('DOC'), async (req, res) => {
+  const surRes = await pool.query('SELECT * FROM surgeries WHERE id = $1', [req.params.id]);
+  const sur = surRes.rows[0];
+  if (!sur) return sendError(req, res, 404, 'not_found', 'Surgery not found.');
+
+  const { rows } = await pool.query(
+    "UPDATE surgeries SET status = 'completed', is_billed = TRUE WHERE id = $1 RETURNING *",
+    [sur.id]
+  );
+
+  if (!sur.is_billed && parseFloat(sur.fee) > 0) {
+    await postChargeToInvoice(pool, {
+      branchId: sur.branch_id,
+      patientId: sur.patient_id,
+      description: `Surgery: ${sur.procedure_name} (${sur.id})`,
+      revenueCategory: 'surgery',
+      quantity: 1,
+      unitPrice: sur.fee
+    });
+  }
+
+  await writeAudit(req.user.id, 'complete_surgery', 'surgery', sur.id);
+  return sendOk(req, res, rows[0]);
+});
+
 // --- ROOMS & ADMISSIONS ---
 router.get('/rooms', authenticate, authorize('ALL'), async (req, res) => {
   const { rows } = await pool.query(`
@@ -217,15 +474,31 @@ router.post('/admissions', authenticate, authorize('REC', 'DOC', 'NUR'), async (
   return sendOk(req, res, rows[0], 201);
 });
 
-router.post('/admissions/:id/discharge', authenticate, authorize('DOC', 'NUR'), async (req, res) => {
+router.post('/admissions/:id/discharge', authenticate, authorize('DOC'), async (req, res) => {
   const { discharge_summary = 'Discharged in stable condition' } = req.body || {};
   const admRes = await pool.query("SELECT * FROM admissions WHERE id = $1 AND status = 'admitted'", [req.params.id]);
   const adm = admRes.rows[0];
   if (!adm) return sendError(req, res, 404, 'not_found', 'Active admission not found.');
   const days = Math.max(1, Math.ceil((Date.now() - new Date(adm.admitted_at).getTime()) / (1000 * 60 * 60 * 24)));
   const roomCharge = (days * parseFloat(adm.daily_rate)).toFixed(2);
-  await pool.query("UPDATE admissions SET status = 'discharged', discharged_at = NOW(), discharge_summary = $1 WHERE id = $2", [discharge_summary, adm.id]);
+  await pool.query(
+    "UPDATE admissions SET status = 'discharged', discharged_at = NOW(), discharge_summary = $1, is_billed = TRUE WHERE id = $2",
+    [discharge_summary, adm.id]
+  );
   await pool.query("UPDATE beds SET status = 'available' WHERE id = $1", [adm.bed_id]);
+
+  if (!adm.is_billed && parseFloat(roomCharge) > 0) {
+    await postChargeToInvoice(pool, {
+      branchId: adm.branch_id,
+      patientId: adm.patient_id,
+      admissionId: adm.id,
+      description: `Inpatient Room Charge (${days} day${days > 1 ? 's' : ''} @ $${adm.daily_rate}/day)`,
+      revenueCategory: 'room_insurance',
+      quantity: days,
+      unitPrice: adm.daily_rate
+    });
+  }
+
   await writeAudit(req.user.id, 'discharge_patient', 'admission', adm.id, { days, roomCharge });
   return sendOk(req, res, { id: adm.id, status: 'discharged', days, room_charge: { amount: roomCharge, currency: 'USD' } });
 });

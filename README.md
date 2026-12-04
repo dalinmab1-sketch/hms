@@ -1,28 +1,29 @@
-# Hospital Management System (HMS) — Full-Stack Single-Server AWS Deployment
+# Hospital Management System (HMS) — Full-Stack Clinical & Customer Portal
 
 Built according to **HMS Requirements Specification v1.0** and **HMS REST API Documentation v1** (Group 4).
 
-## Architecture (Single AWS EC2 Server)
-All services run in isolated Docker containers behind a single Nginx reverse proxy:
-- **Nginx (`:80 / :443`)**: Reverse proxy, TLS termination, static asset routing (`/`) and API routing (`/v1/*`).
-- **Frontend (React + Vite + Tailwind CSS)**: Bilingual (English / Khmer ខ្មែរ) clinical & executive UI with USD/KHR toggle and RBAC navigation.
-- **Backend (Node.js 24 LTS + Express)**: REST API `/v1` implementing RBAC, JWT auth with 5-strike lockout, FEFO pharmacy engine, immutable invoicing, idempotency keys, and live financial reporting.
-- **Database (PostgreSQL 17)**: ACID-compliant relational database using `NUMERIC(12,2)` for exact financial precision and automated daily backups.
+## What's Included
+- **Public Hospital Website & Customer Portal (`/`)**: Specialist directory, transparent laboratory & inpatient ward tariffs, online patient registration/login (`PAT`), live outpatient queue tracker, verified lab report viewer, and itemized insurance-split invoices.
+- **Role-Isolated Staff Workspaces (`/staff`)**: Dedicated operational views with full create/edit workflows for all 9 staff roles (`ADM`, `MGR`, `DOC`, `NUR`, `REC`, `PHA`, `LAB`, `CSH`, `ACC`).
+- **End-to-End Clinical & Auto-Billing Ledger**:
+  - Reception check-in issues live queue numbers.
+  - Doctor OPD consultations record vitals, diagnoses, allergy-checked e-prescriptions, and lab orders, and auto-post consultation fees on close.
+  - Lab verification auto-flags abnormal values and posts lab charges.
+  - Pharmacy dispenses via **FEFO** (First-Expired, First-Out), blocks expired batches, and auto-bills medicines.
+  - **Virtual Ward & Bed Digital Twin**: Interactive floor-by-floor bed telemetry for admissions and discharges with automatic room-charge billing.
+  - Cashier POS supports idempotent payments (Cash, KHQR, Card, Bank Transfer) with automatic 70/30 insurance splitting.
+- **Bilingual & Dual-Currency**: Instant **English / Khmer (ខ្មែរ)** and **USD ($) / KHR (៛)** switching.
 
-## Quick Start (Local Development or AWS EC2)
-1. Provision an AWS EC2 instance (**t3.small** or **t3.medium**, **Ubuntu 24.04 LTS / 26.04 LTS**, 30GB gp3 EBS).
-2. In AWS Security Group, open inbound ports: `22` (SSH), `80` (HTTP), `443` (HTTPS).
-3. Upload & unzip this project on your EC2 instance, then run:
+## Deploying Updates to Existing AWS Server
+1. Push this repository to GitHub (`git add . && git commit -m "Upgrade HMS" && git push origin main`).
+2. On your AWS EC2 server, pull the changes, apply the non-destructive database migration, and rebuild:
    ```bash
-   chmod +x deploy-aws.sh
-   ./deploy-aws.sh
+   git pull origin main
+   docker compose exec -T db psql -U ${POSTGRES_USER:-hms_user} -d ${POSTGRES_DB:-hms_db} < backend/db/migration_all.sql
+   docker compose up -d --build backend frontend
    ```
-4. Access the app at `http://<YOUR_EC2_PUBLIC_IP>`.
 
-## Enabling HTTPS (TLS 1.2+) with Let's Encrypt
-Point your domain (e.g., `hms.yourhospital.com`) to your EC2 Elastic IP, then install Certbot on the host or run a Certbot container and mount certificates to `./nginx/certs`.
-
-## Demo Credentials (Password for all: `Hms@2026`)
+## Demo Credentials (Password for all staff accounts: `Hms@2026`)
 | Username | Role Code | Role Name |
 | --- | --- | --- |
 | `manager` | `MGR` | Hospital Owner / Manager |

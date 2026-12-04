@@ -1,6 +1,7 @@
 import express from 'express';
 import { pool, genId, writeAudit } from '../db.js';
 import { authenticate, authorize, sendError, sendOk } from '../middleware/auth.js';
+import { postChargeToInvoice } from '../utils/billing.js';
 
 const router = express.Router();
 
@@ -18,7 +19,18 @@ router.get('/medicines', authenticate, authorize('ALL'), async (req, res) => {
   return sendOk(req, res, rows);
 });
 
-router.get('/inventory/alerts', authenticate, authorize('PHA', 'MGR'), async (req, res) => {
+router.get('/prescriptions', authenticate, authorize('ADM', 'PHA', 'DOC', 'NUR'), async (req, res) => {
+  const { rows } = await pool.query(`
+    SELECT rx.*, p.full_name AS patient_name, p.patient_no, p.allergies, u.full_name AS doctor_name
+    FROM prescriptions rx
+    JOIN patients p ON p.id = rx.patient_id
+    JOIN users u ON u.id = rx.doctor_id
+    ORDER BY rx.created_at DESC
+  `);
+  return sendOk(req, res, rows);
+});
+
+router.get('/inventory/alerts', authenticate, authorize('ADM', 'PHA', 'MGR'), async (req, res) => {
   const lowStock = await pool.query(`
     SELECT m.id, m.name, m.reorder_level,
            COALESCE(SUM(CASE WHEN sb.expiry_date > CURRENT_DATE THEN sb.quantity ELSE 0 END), 0)::int AS available_stock
@@ -37,7 +49,7 @@ router.get('/inventory/alerts', authenticate, authorize('PHA', 'MGR'), async (re
   return sendOk(req, res, { low_stock: lowStock.rows, near_expiry: nearExpiry.rows });
 });
 
-// FEFO Dispensing Engine (BR-03: earliest-expiring non-expired batch first; blocks expired batches)
+// FEFO Dispensing Engine (BR-03 + Auto-Billing)
 router.post('/pharmacy/dispenses', authenticate, authorize('PHA'), async (req, res) => {
   const { patient_id = null, prescription_id = null, items = [] } = req.body || {};
   if (!items.length) return sendError(req, res, 422, 'validation_failed', 'At least one medicine item is required.');
@@ -45,6 +57,19 @@ router.post('/pharmacy/dispenses', authenticate, authorize('PHA'), async (req, r
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+
+    let resolvedPatientId = patient_id;
+    let resolvedVisitId = null;
+
+    if (prescription_id) {
+      const rxRes = await client.query('SELECT * FROM prescriptions WHERE id = $1 FOR UPDATE', [prescription_id]);
+      const rx = rxRes.rows[0];
+      if (!rx) throw { status: 404, code: 'not_found', message: `Prescription ${prescription_id} not found.` };
+      if (rx.status === 'dispensed') throw { status: 409, code: 'conflict', message: 'Prescription has already been dispensed.' };
+      resolvedPatientId = resolvedPatientId || rx.patient_id;
+      resolvedVisitId = rx.visit_id;
+    }
+
     const dispensedLines = [];
     let grandTotal = 0;
 
@@ -87,19 +112,43 @@ router.post('/pharmacy/dispenses', authenticate, authorize('PHA'), async (req, r
 
     const id = genId('dsp');
     await client.query(
-      `INSERT INTO pharmacy_dispenses (id, branch_id, prescription_id, patient_id, pharmacist_id, items, total_amount)
-       VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-      [id, req.branchId, prescription_id, patient_id, req.user.id, JSON.stringify(dispensedLines), grandTotal.toFixed(2)]
+      `INSERT INTO pharmacy_dispenses (id, branch_id, prescription_id, visit_id, patient_id, pharmacist_id, items, total_amount)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+      [id, req.branchId, prescription_id, resolvedVisitId, resolvedPatientId, req.user.id, JSON.stringify(dispensedLines), grandTotal.toFixed(2)]
     );
+
+    if (prescription_id) {
+      await client.query("UPDATE prescriptions SET status = 'dispensed', dispensed_at = NOW() WHERE id = $1", [prescription_id]);
+    }
+
+    if (resolvedPatientId && grandTotal > 0) {
+      for (const line of dispensedLines) {
+        await postChargeToInvoice(client, {
+          branchId: req.branchId,
+          patientId: resolvedPatientId,
+          visitId: resolvedVisitId,
+          description: `${line.medicine_name} x${line.quantity} (Batch ${line.batch_no})`,
+          revenueCategory: 'medicine',
+          quantity: line.quantity,
+          unitPrice: line.unit_price
+        });
+      }
+    }
+
     await client.query('COMMIT');
-    await writeAudit(req.user.id, 'fefo_dispense', 'pharmacy_dispense', id, { total: grandTotal.toFixed(2) });
-    return sendOk(req, res, {
-      id,
-      status: 'dispensed',
-      items: dispensedLines,
-      revenue_category: 'medicine',
-      total: { amount: grandTotal.toFixed(2), currency: 'USD' }
-    }, 201);
+    await writeAudit(req.user.id, 'fefo_dispense', 'pharmacy_dispense', id, { total: grandTotal.toFixed(2), patient_id: resolvedPatientId });
+    return sendOk(
+      req,
+      res,
+      {
+        id,
+        status: 'dispensed',
+        items: dispensedLines,
+        revenue_category: 'medicine',
+        total: { amount: grandTotal.toFixed(2), currency: 'USD' }
+      },
+      201
+    );
   } catch (err) {
     await client.query('ROLLBACK');
     if (err.status) return sendError(req, res, err.status, err.code, err.message);

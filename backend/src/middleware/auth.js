@@ -39,10 +39,18 @@ export function authenticate(req, res, next) {
 
 export function authorize(...allowedRoles) {
   return (req, res, next) => {
-    if (!req.user) return sendError(req, res, 401, 'unauthenticated', 'Authentication required.');
-    if (allowedRoles.includes('ALL') || allowedRoles.includes(req.user.role) || req.user.role === 'ADM') {
+    if (!req.user) {
+      return sendError(req, res, 401, 'unauthenticated', 'Authentication required.');
+    }
+    if (allowedRoles.includes('ALL') || allowedRoles.includes(req.user.role)) {
       return next();
     }
-    return sendError(req, res, 403, 'forbidden', `Role ${req.user.role} is not permitted for this action.`);
+    return sendError(
+      req,
+      res,
+      403,
+      'forbidden',
+      `Role ${req.user.role} is not permitted for this action.`
+    );
   };
 }

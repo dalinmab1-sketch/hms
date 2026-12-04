@@ -9,6 +9,7 @@ import authRoutes from './routes/auth.js';
 import clinicalRoutes from './routes/clinical.js';
 import pharmacyRoutes from './routes/pharmacy.js';
 import financeRoutes from './routes/finance.js';
+import portalRoutes from './routes/portal.js';
 
 const app = express();
 const PORT = process.env.PORT || 4000;
@@ -32,6 +33,7 @@ app.use('/v1/auth', authRoutes);
 app.use('/v1', clinicalRoutes);
 app.use('/v1', pharmacyRoutes);
 app.use('/v1', financeRoutes);
+app.use('/v1', portalRoutes);
 
 app.use((req, res) => sendError(req, res, 404, 'not_found', `Endpoint ${req.method} ${req.originalUrl} not found.`));
 

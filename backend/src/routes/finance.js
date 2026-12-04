@@ -5,7 +5,7 @@ import { authenticate, authorize, sendError, sendOk } from '../middleware/auth.j
 const router = express.Router();
 
 // --- INVOICES & PAYMENTS ---
-router.get('/invoices', authenticate, authorize('CSH', 'ACC', 'REC', 'MGR'), async (req, res) => {
+router.get('/invoices', authenticate, authorize('ADM', 'CSH', 'ACC', 'REC', 'MGR'), async (req, res) => {
   const { rows } = await pool.query(`
     SELECT i.*, p.full_name AS patient_name, p.patient_no,
            COALESCE(json_agg(ii.*) FILTER (WHERE ii.id IS NOT NULL), '[]') AS items
@@ -18,7 +18,29 @@ router.get('/invoices', authenticate, authorize('CSH', 'ACC', 'REC', 'MGR'), asy
   return sendOk(req, res, rows);
 });
 
-router.post('/payments', authenticate, authorize('CSH', 'ACC'), async (req, res) => {
+router.post('/invoices/:id/finalize', authenticate, authorize('CSH'), async (req, res) => {
+  const { rows } = await pool.query(
+    "UPDATE invoices SET status = 'finalized' WHERE id = $1 AND status = 'draft' RETURNING *",
+    [req.params.id]
+  );
+  if (!rows[0]) return sendError(req, res, 409, 'conflict', 'Invoice not found or not in draft status.');
+  await writeAudit(req.user.id, 'finalize_invoice', 'invoice', req.params.id);
+  return sendOk(req, res, rows[0]);
+});
+
+router.post('/invoices/:id/void', authenticate, authorize('ACC', 'MGR'), async (req, res) => {
+  const { reason = '' } = req.body || {};
+  if (!reason.trim()) return sendError(req, res, 422, 'validation_failed', 'Void reason is required.');
+  const { rows } = await pool.query(
+    "UPDATE invoices SET status = 'void', balance = 0.00 WHERE id = $1 AND status != 'paid' RETURNING *",
+    [req.params.id]
+  );
+  if (!rows[0]) return sendError(req, res, 409, 'conflict', 'Cannot void a paid or missing invoice.');
+  await writeAudit(req.user.id, 'void_invoice', 'invoice', req.params.id, { reason });
+  return sendOk(req, res, rows[0]);
+});
+
+router.post('/payments', authenticate, authorize('CSH'), async (req, res) => {
   const idempKey = req.headers['idempotency-key'] || null;
   if (idempKey) {
     const existing = await pool.query('SELECT * FROM payments WHERE idempotency_key = $1', [idempKey]);
@@ -55,7 +77,7 @@ router.post('/payments', authenticate, authorize('CSH', 'ACC'), async (req, res)
 });
 
 // --- INSURANCE CLAIMS ---
-router.get('/insurance/claims', authenticate, authorize('ACC', 'CSH', 'MGR'), async (req, res) => {
+router.get('/insurance/claims', authenticate, authorize('ADM', 'ACC', 'CSH', 'MGR'), async (req, res) => {
   const { rows } = await pool.query(`
     SELECT c.*, p.full_name AS patient_name, ip.name AS provider_name, ip.plan_name
     FROM insurance_claims c
@@ -66,35 +88,65 @@ router.get('/insurance/claims', authenticate, authorize('ACC', 'CSH', 'MGR'), as
   return sendOk(req, res, rows);
 });
 
-// --- EXPENSES ---
+router.post('/insurance/claims/:id/submit', authenticate, authorize('ACC'), async (req, res) => {
+  const { rows } = await pool.query(
+    "UPDATE insurance_claims SET status = 'submitted' WHERE id = $1 RETURNING *",
+    [req.params.id]
+  );
+  if (!rows[0]) return sendError(req, res, 404, 'not_found', 'Claim not found.');
+  await writeAudit(req.user.id, 'submit_claim', 'insurance_claim', req.params.id);
+  return sendOk(req, res, rows[0]);
+});
+
+router.post('/insurance/claims/:id/settle', authenticate, authorize('ACC'), async (req, res) => {
+  const { rows } = await pool.query(
+    "UPDATE insurance_claims SET status = 'paid' WHERE id = $1 RETURNING *",
+    [req.params.id]
+  );
+  if (!rows[0]) return sendError(req, res, 404, 'not_found', 'Claim not found.');
+  await writeAudit(req.user.id, 'settle_claim', 'insurance_claim', req.params.id);
+  return sendOk(req, res, rows[0]);
+});
+
+// --- EXPENSES (ADM excluded per Appendix A; ACC creates, MGR approves) ---
 router.get('/expenses', authenticate, authorize('ACC', 'MGR'), async (req, res) => {
   const { rows } = await pool.query('SELECT * FROM expenses ORDER BY expense_date DESC, created_at DESC');
   return sendOk(req, res, rows);
 });
 
-router.post('/expenses', authenticate, authorize('ACC', 'MGR'), async (req, res) => {
+router.post('/expenses', authenticate, authorize('ACC'), async (req, res) => {
   const { category, description, amount, expense_date, recurring = 'none' } = req.body || {};
   if (!category || !description || !amount || !expense_date) {
     return sendError(req, res, 422, 'validation_failed', 'category, description, amount, and expense_date are required.');
   }
   const ym = expense_date.slice(0, 7);
-  const fp = await pool.query("SELECT status FROM financial_periods WHERE year_month = $1", [ym]);
+  const fp = await pool.query('SELECT status FROM financial_periods WHERE year_month = $1', [ym]);
   if (fp.rows[0]?.status === 'closed') {
     return sendError(req, res, 409, 'period_closed', `Financial period ${ym} is closed.`);
   }
   const id = genId('exp');
-  const status = parseFloat(amount) > 2000 && req.user.role !== 'MGR' ? 'pending' : 'approved';
+  const status = parseFloat(amount) > 2000 ? 'pending' : 'approved';
   const { rows } = await pool.query(
     `INSERT INTO expenses (id, branch_id, category, description, amount, expense_date, recurring, status, created_by)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
     [id, req.branchId, category, description, parseFloat(amount).toFixed(2), expense_date, recurring, status, req.user.id]
   );
-  await writeAudit(req.user.id, 'create_expense', 'expense', id, { category, amount });
+  await writeAudit(req.user.id, 'create_expense', 'expense', id, { category, amount, status });
   return sendOk(req, res, rows[0], 201);
 });
 
+router.post('/expenses/:id/approve', authenticate, authorize('MGR'), async (req, res) => {
+  const { rows } = await pool.query(
+    "UPDATE expenses SET status = 'approved' WHERE id = $1 RETURNING *",
+    [req.params.id]
+  );
+  if (!rows[0]) return sendError(req, res, 404, 'not_found', 'Expense not found.');
+  await writeAudit(req.user.id, 'approve_expense', 'expense', req.params.id);
+  return sendOk(req, res, rows[0]);
+});
+
 // --- DASHBOARD & LIVE REPORTS ---
-router.get('/dashboard/summary', authenticate, authorize('ALL'), async (req, res) => {
+router.get('/dashboard/summary', authenticate, authorize('ADM', 'MGR'), async (req, res) => {
   const revRes = await pool.query(`
     SELECT revenue_category AS category, COALESCE(SUM(amount),0)::numeric(12,2) AS amount
     FROM invoice_items ii
@@ -104,7 +156,7 @@ router.get('/dashboard/summary', authenticate, authorize('ALL'), async (req, res
   `);
   const expRes = await pool.query(`
     SELECT category, COALESCE(SUM(amount),0)::numeric(12,2) AS amount
-    FROM expenses WHERE status != 'rejected'
+    FROM expenses WHERE status = 'approved'
     GROUP BY category
   `);
   const bedsRes = await pool.query(`
@@ -152,7 +204,7 @@ router.get('/audit-logs', authenticate, authorize('ADM', 'MGR'), async (req, res
   return sendOk(req, res, rows);
 });
 
-router.get('/branches', authenticate, authorize('ALL'), async (req, res) => {
+router.get('/branches', authenticate, authorize('ADM', 'MGR'), async (req, res) => {
   const { rows } = await pool.query('SELECT * FROM branches WHERE is_active = TRUE ORDER BY id');
   return sendOk(req, res, rows);
 });

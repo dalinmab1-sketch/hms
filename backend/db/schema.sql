@@ -1,4 +1,4 @@
--- HMS PostgreSQL Schema v1.0 (Covers all 12 Modules: AUTH, PAT, APT, LAB, PHR, SUR, ROOM, INS, BIL, FIN, RPT, BRN)
+-- HMS PostgreSQL Schema v1.1 (Full 12 Modules + Consultations Auto-Billing + Customer Portal)
 
 CREATE TABLE IF NOT EXISTS branches (
   id TEXT PRIMARY KEY,
@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS patients (
   allergies JSONB DEFAULT '[]'::jsonb,
   chronic_conditions JSONB DEFAULT '[]'::jsonb,
   emergency_contact JSONB DEFAULT '{}'::jsonb,
+  portal_password_hash TEXT,
   created_at TIMESTAMPTZ DEFAULT NOW(),
   updated_at TIMESTAMPTZ DEFAULT NOW()
 );
@@ -67,10 +68,13 @@ CREATE TABLE IF NOT EXISTS visits (
   vitals JSONB DEFAULT '{}'::jsonb,
   examination TEXT,
   diagnosis TEXT,
+  diagnoses JSONB DEFAULT '[]'::jsonb,
   treatment_plan TEXT,
-  consultation_fee NUMERIC(12,2) DEFAULT 15.00,
+  consultation_fee NUMERIC(12,2) DEFAULT 10.00,
   status TEXT DEFAULT 'open' CHECK (status IN ('open','closed')),
+  is_billed BOOLEAN DEFAULT FALSE,
   created_at TIMESTAMPTZ DEFAULT NOW(),
+  updated_at TIMESTAMPTZ DEFAULT NOW(),
   closed_at TIMESTAMPTZ
 );
 
@@ -97,6 +101,7 @@ CREATE TABLE IF NOT EXISTS lab_orders (
   results JSONB DEFAULT '[]'::jsonb,
   total_price NUMERIC(12,2) DEFAULT 0.00,
   verified_by TEXT REFERENCES users(id),
+  is_billed BOOLEAN DEFAULT FALSE,
   created_at TIMESTAMPTZ DEFAULT NOW(),
   updated_at TIMESTAMPTZ DEFAULT NOW()
 );
@@ -128,11 +133,14 @@ CREATE TABLE IF NOT EXISTS stock_batches (
 
 CREATE TABLE IF NOT EXISTS prescriptions (
   id TEXT PRIMARY KEY,
+  branch_id TEXT REFERENCES branches(id),
   visit_id TEXT REFERENCES visits(id),
   patient_id TEXT NOT NULL REFERENCES patients(id),
   doctor_id TEXT NOT NULL REFERENCES users(id),
   items JSONB NOT NULL,
+  notes TEXT DEFAULT '',
   status TEXT DEFAULT 'pending' CHECK (status IN ('pending','dispensed','cancelled')),
+  dispensed_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
@@ -140,6 +148,7 @@ CREATE TABLE IF NOT EXISTS pharmacy_dispenses (
   id TEXT PRIMARY KEY,
   branch_id TEXT REFERENCES branches(id),
   prescription_id TEXT REFERENCES prescriptions(id),
+  visit_id TEXT REFERENCES visits(id),
   patient_id TEXT REFERENCES patients(id),
   pharmacist_id TEXT REFERENCES users(id),
   items JSONB NOT NULL,
@@ -167,6 +176,7 @@ CREATE TABLE IF NOT EXISTS surgeries (
   status TEXT DEFAULT 'scheduled' CHECK (status IN ('scheduled','in_progress','completed','cancelled')),
   notes TEXT,
   outcome TEXT,
+  is_billed BOOLEAN DEFAULT FALSE,
   created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
@@ -198,7 +208,8 @@ CREATE TABLE IF NOT EXISTS admissions (
   status TEXT DEFAULT 'admitted' CHECK (status IN ('admitted','transferred','discharged')),
   admitted_at TIMESTAMPTZ DEFAULT NOW(),
   discharged_at TIMESTAMPTZ,
-  discharge_summary TEXT
+  discharge_summary TEXT,
+  is_billed BOOLEAN DEFAULT FALSE
 );
 
 CREATE TABLE IF NOT EXISTS insurance_providers (
