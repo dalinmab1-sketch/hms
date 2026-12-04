@@ -8,7 +8,7 @@ const router = express.Router();
 
 // 1. Public Hospital Info (Doctors, Lab Catalogue, Rooms & Available Beds)
 router.get('/portal/public-info', async (req, res) => {
-  const [doctors, labTests, rooms, bedsList, bedSummary] = await Promise.all([
+  const [doctors, labTests, rooms, bedsList, bedSummary, medicines] = await Promise.all([
     pool.query("SELECT id, full_name, department FROM users WHERE role_code = 'DOC' AND is_active = TRUE ORDER BY full_name"),
     pool.query('SELECT id, code, name, sample_type, price FROM lab_tests ORDER BY name'),
     pool.query('SELECT DISTINCT ward_type, floor, daily_rate FROM rooms ORDER BY daily_rate ASC'),
@@ -19,7 +19,16 @@ router.get('/portal/public-info', async (req, res) => {
       JOIN rooms r ON r.id = b.room_id
       ORDER BY r.floor ASC, r.room_no ASC, b.bed_code ASC
     `),
-    pool.query("SELECT COUNT(*)::int AS total, COUNT(*) FILTER (WHERE status = 'available')::int AS available FROM beds")
+    pool.query("SELECT COUNT(*)::int AS total, COUNT(*) FILTER (WHERE status = 'available')::int AS available FROM beds"),
+    pool.query(`
+      SELECT m.id, m.name, m.generic_name, m.form, m.strength, m.unit, m.category, m.selling_price,
+             COALESCE(SUM(CASE WHEN sb.expiry_date > CURRENT_DATE THEN sb.quantity ELSE 0 END), 0)::int AS available_stock
+      FROM medicines m
+      LEFT JOIN stock_batches sb ON sb.medicine_id = m.id
+      WHERE m.is_active = TRUE
+      GROUP BY m.id
+      ORDER BY m.name ASC
+    `)
   ]);
 
   return sendOk(req, res, {
@@ -27,7 +36,8 @@ router.get('/portal/public-info', async (req, res) => {
     lab_tests: labTests.rows,
     room_tariffs: rooms.rows,
     beds: bedsList.rows,
-    bed_availability: bedSummary.rows[0]
+    bed_availability: bedSummary.rows[0],
+    medicines: medicines.rows
   });
 });
 
